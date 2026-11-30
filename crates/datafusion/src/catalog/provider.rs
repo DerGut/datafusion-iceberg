@@ -19,10 +19,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
+use datafusion::common::TableReference;
 use datafusion::error::Result;
+use datafusion::prelude::SessionConfig;
 use futures::future::try_join_all;
 use iceberg::{Catalog, NamespaceIdent, SessionCatalog, SessionContext};
 
+use super::query::resolve_query_schemas;
 use super::schema::IcebergSchemaProvider;
 use super::session_bound::SessionBoundCatalog;
 use crate::to_datafusion_error;
@@ -95,6 +98,62 @@ impl IcebergCatalogProvider {
         context: SessionContext,
     ) -> Result<Self> {
         Self::try_new(Arc::new(SessionBoundCatalog::new(catalog, context))).await
+    }
+
+    /// Resolves the referenced tables in one catalog for a single read query.
+    ///
+    /// The application supplies a trusted Iceberg [`SessionContext`] through
+    /// [`SessionConfig::with_extension`]. Reuse its session ID only for the same
+    /// authorization context. Each DataFusion schema name maps to a single
+    /// Iceberg namespace component. Ordinary and metadata table references
+    /// share the loaded table for schema resolution and scanning.
+    ///
+    /// Register the result in a query-local DataFusion session before planning
+    /// the statement. Resolve again for each query to pick up metadata changes.
+    /// The provider is read-only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the context extension is missing, a metadata table
+    /// suffix is invalid, or a referenced table cannot be loaded or converted.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use datafusion::arrow::record_batch::RecordBatch;
+    /// # use datafusion::error::Result;
+    /// use datafusion::prelude::{SessionConfig, SessionContext};
+    /// use iceberg::{SessionCatalog, SessionContext as IcebergSessionContext};
+    /// use iceberg_datafusion::IcebergCatalogProvider;
+    /// use std::sync::Arc;
+    ///
+    /// async fn read_orders(
+    ///     catalog: Arc<dyn SessionCatalog>,
+    ///     authenticated_context: IcebergSessionContext,
+    /// ) -> Result<Vec<RecordBatch>> {
+    ///     let config = SessionConfig::new().with_extension(Arc::new(authenticated_context));
+    ///     let ctx = SessionContext::new_with_config(config);
+    ///     let state = ctx.state();
+    ///     let dialect = state.config().options().sql_parser.dialect;
+    ///     let statement = state.sql_to_statement("SELECT * FROM iceberg.sales.orders", &dialect)?;
+    ///     let references = state.resolve_table_references(&statement)?;
+    ///     let provider = IcebergCatalogProvider::resolve_for_query(
+    ///         catalog.as_ref(), "iceberg", &references, state.config(),
+    ///     ).await?;
+    ///     ctx.register_catalog("iceberg", Arc::new(provider));
+    ///     let plan = ctx.state().statement_to_plan(statement).await?;
+    ///     ctx.execute_logical_plan(plan).await?.collect().await
+    /// }
+    /// ```
+    pub async fn resolve_for_query(
+        catalog: &dyn SessionCatalog,
+        catalog_name: &str,
+        references: &[TableReference],
+        config: &SessionConfig,
+    ) -> Result<Self> {
+        let schemas =
+            resolve_query_schemas(catalog, catalog_name, references, config).await?;
+        Ok(Self { schemas })
     }
 }
 

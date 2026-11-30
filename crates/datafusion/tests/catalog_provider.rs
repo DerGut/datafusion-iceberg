@@ -22,9 +22,13 @@ use std::error::Error;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::arrow::array::{ArrayRef, AsArray, Int32Array, RecordBatch, StringArray};
+use datafusion::arrow::datatypes::{DataType, Field, Int32Type, Schema as ArrowSchema};
+use datafusion::common::TableReference;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::context::SessionContext;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
+use datafusion::prelude::SessionConfig;
 use iceberg::sensitive::SensitiveString;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::table::Table;
@@ -33,7 +37,9 @@ use iceberg::{
     Result as IcebergResult, SessionCatalog, SessionContext as IcebergSessionContext,
     TableCommit, TableCreation, TableIdent,
 };
-use iceberg_datafusion::{IcebergCatalogProvider, from_datafusion_error};
+use iceberg_datafusion::{
+    IcebergCatalogProvider, IcebergDataFusionConfig, from_datafusion_error,
+};
 use iceberg_datafusion_test_tools::FixtureCatalog;
 
 /// The schema of the tables here: `foo1 INT NOT NULL, foo2 STRING NOT NULL`.
@@ -175,11 +181,7 @@ async fn test_session_catalog_uses_fixed_context() -> Result<(), Box<dyn Error>>
         )
         .create()
         .await?;
-    let catalog = Arc::new(RecordingSessionCatalog {
-        inner: fixtures.catalog(),
-        calls: Mutex::default(),
-        deny_table_loads: false,
-    });
+    let catalog = Arc::new(RecordingSessionCatalog::new(fixtures.catalog()));
     let iceberg_context = IcebergSessionContext::builder()
         .identity("test-user".to_string())
         .properties(HashMap::from([(
@@ -235,9 +237,8 @@ async fn test_session_catalog_forwards_table_load_error() -> Result<(), Box<dyn 
         .create()
         .await?;
     let catalog = Arc::new(RecordingSessionCatalog {
-        inner: fixtures.catalog(),
-        calls: Mutex::default(),
         deny_table_loads: true,
+        ..RecordingSessionCatalog::new(fixtures.catalog())
     });
 
     let error = IcebergCatalogProvider::try_new_with_session_catalog(
@@ -253,14 +254,183 @@ async fn test_session_catalog_forwards_table_load_error() -> Result<(), Box<dyn 
     Ok(())
 }
 
+#[tokio::test]
+async fn test_query_resolution_reads_data_and_metadata_with_each_context()
+-> Result<(), Box<dyn Error>> {
+    let alice = fixture_with_row(17).await?;
+    let bob = fixture_with_row(29).await?;
+    let catalog = RecordingSessionCatalog {
+        deny_listing: true,
+        catalogs_by_identity: HashMap::from([
+            ("alice".to_string(), alice.catalog()),
+            ("bob".to_string(), bob.catalog()),
+        ]),
+        ..RecordingSessionCatalog::new(alice.catalog())
+    };
+    let alice_context = IcebergSessionContext::builder()
+        .identity("alice".to_string())
+        .build();
+    let bob_context = IcebergSessionContext::builder()
+        .identity("bob".to_string())
+        .build();
+
+    let (alice_rows, bob_rows) = tokio::try_join!(
+        run_resolved_query(&catalog, alice_context.clone()),
+        run_resolved_query(&catalog, bob_context.clone()),
+    )?;
+    for (batches, expected) in [(alice_rows, 17), (bob_rows, 29)] {
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| batch.column(0).as_primitive::<Int32Type>().values())
+            .copied()
+            .collect();
+        assert_eq!(ids, [expected]);
+    }
+
+    // Each query loads the table once, even with multiple names and a metadata
+    // reference. Catalog listing is denied for both identities.
+    let calls = catalog.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    for expected in [alice_context, bob_context] {
+        let (operation, context) = calls
+            .iter()
+            .find(|(_, context)| context.identity() == expected.identity())
+            .unwrap();
+        assert_eq!(*operation, "load_table");
+        assert_eq!(context.session_id(), expected.session_id());
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_query_resolution_requires_context_before_catalog_calls()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let catalog = RecordingSessionCatalog::new(fixtures.catalog());
+    let mut config =
+        SessionConfig::new().with_option_extension(IcebergDataFusionConfig::default());
+    assert!(
+        config
+            .options_mut()
+            .set("iceberg.identity", "alice")
+            .is_err()
+    );
+
+    let error = IcebergCatalogProvider::resolve_for_query(
+        &catalog,
+        "iceberg",
+        &[TableReference::full("iceberg", "test_ns", "my_table")],
+        &config,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, DataFusionError::Configuration(_)));
+    assert!(
+        error
+            .to_string()
+            .contains("requires a SessionContext extension")
+    );
+    assert!(catalog.calls.lock().unwrap().is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_query_resolution_skips_references_to_other_catalogs()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let catalog = RecordingSessionCatalog::new(fixtures.catalog());
+    let config = SessionConfig::new()
+        .with_default_catalog_and_schema("local", "test_ns")
+        .with_extension(Arc::new(IcebergSessionContext::empty()));
+
+    IcebergCatalogProvider::resolve_for_query(
+        &catalog,
+        "iceberg",
+        &[
+            TableReference::bare("local_table"),
+            TableReference::full("other", "test_ns", "other_table"),
+        ],
+        &config,
+    )
+    .await?;
+    assert!(catalog.calls.lock().unwrap().is_empty());
+
+    Ok(())
+}
+
+async fn fixture_with_row(id: i32) -> Result<FixtureCatalog, Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let mut table = fixtures
+        .table(
+            TableIdent::from_strs(["test_ns", "my_table"])?,
+            foo_schema(),
+        )
+        .create()
+        .await?;
+    let batch = RecordBatch::try_from_iter([
+        ("foo1", Arc::new(Int32Array::from(vec![id])) as ArrayRef),
+        (
+            "foo2",
+            Arc::new(StringArray::from(vec!["value"])) as ArrayRef,
+        ),
+    ])?;
+    table.append().file(batch).commit().await?;
+    Ok(fixtures)
+}
+
+async fn run_resolved_query(
+    catalog: &dyn SessionCatalog,
+    context: IcebergSessionContext,
+) -> DataFusionResult<Vec<RecordBatch>> {
+    let config = SessionConfig::new()
+        .with_default_catalog_and_schema("iceberg", "test_ns")
+        .with_option_extension(IcebergDataFusionConfig::default())
+        .set_bool("iceberg.execution.eager_file_planning", true)
+        .with_extension(Arc::new(context));
+    let ctx = SessionContext::new_with_config(config);
+    let state = ctx.state();
+    let dialect = state.config().options().sql_parser.dialect;
+    let statement = state.sql_to_statement(
+        "SELECT data.foo1, snapshots.snapshot_id FROM my_table AS data \
+         JOIN iceberg.test_ns.my_table AS qualified ON data.foo1 = qualified.foo1 \
+         CROSS JOIN test_ns.\"my_table$snapshots\" AS snapshots",
+        &dialect,
+    )?;
+    let references = state.resolve_table_references(&statement)?;
+    let provider = IcebergCatalogProvider::resolve_for_query(
+        catalog,
+        "iceberg",
+        &references,
+        state.config(),
+    )
+    .await?;
+    ctx.register_catalog("iceberg", Arc::new(provider));
+    let plan = ctx.state().statement_to_plan(statement).await?;
+    ctx.execute_logical_plan(plan).await?.collect().await
+}
+
 #[derive(Debug)]
 struct RecordingSessionCatalog {
     inner: Arc<dyn Catalog>,
     calls: Mutex<Vec<(&'static str, IcebergSessionContext)>>,
     deny_table_loads: bool,
+    deny_listing: bool,
+    catalogs_by_identity: HashMap<String, Arc<dyn Catalog>>,
 }
 
 impl RecordingSessionCatalog {
+    fn new(inner: Arc<dyn Catalog>) -> Self {
+        Self {
+            inner,
+            calls: Mutex::default(),
+            deny_table_loads: false,
+            deny_listing: false,
+            catalogs_by_identity: HashMap::new(),
+        }
+    }
+
     fn record(&self, operation: &'static str, context: &IcebergSessionContext) {
         self.calls
             .lock()
@@ -277,6 +447,12 @@ impl SessionCatalog for RecordingSessionCatalog {
         parent: Option<&NamespaceIdent>,
     ) -> IcebergResult<Vec<NamespaceIdent>> {
         self.record("list_namespaces", context);
+        if self.deny_listing {
+            return Err(IcebergError::new(
+                ErrorKind::PreconditionFailed,
+                "listing denied",
+            ));
+        }
         self.inner.list_namespaces(parent).await
     }
 
@@ -333,6 +509,12 @@ impl SessionCatalog for RecordingSessionCatalog {
         namespace: &NamespaceIdent,
     ) -> IcebergResult<Vec<TableIdent>> {
         self.record("list_tables", context);
+        if self.deny_listing {
+            return Err(IcebergError::new(
+                ErrorKind::PreconditionFailed,
+                "listing denied",
+            ));
+        }
         self.inner.list_tables(namespace).await
     }
 
@@ -358,7 +540,11 @@ impl SessionCatalog for RecordingSessionCatalog {
                 "table load denied",
             ));
         }
-        self.inner.load_table(table).await
+        let catalog = context
+            .identity()
+            .and_then(|identity| self.catalogs_by_identity.get(identity))
+            .unwrap_or(&self.inner);
+        catalog.load_table(table).await
     }
 
     async fn drop_table(

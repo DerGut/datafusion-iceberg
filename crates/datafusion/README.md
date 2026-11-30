@@ -20,3 +20,12 @@
 # Apache Iceberg DataFusion Integration
 
 This crate contains the integration of Apache DataFusion and Apache Iceberg.
+
+## Query-scoped catalog reads
+
+For request-specific authorization, put an authenticated Iceberg `SessionContext` in
+DataFusion's typed `SessionConfig` extensions. Use
+[`IcebergCatalogProvider::resolve_for_query`](src/catalog/provider.rs) between parsing
+and planning to load just the Iceberg tables that the statement references. The
+method's Rust example shows how to register the resolved provider in a query-local
+DataFusion session.

@@ -16,6 +16,7 @@
 // under the License.
 
 mod provider;
+mod query;
 mod schema;
 mod session_bound;
 
