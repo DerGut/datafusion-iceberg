@@ -17,5 +17,6 @@
 
 mod provider;
 mod schema;
+mod session_bound;
 
 pub use provider::IcebergCatalogProvider;

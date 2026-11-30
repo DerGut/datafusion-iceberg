@@ -21,9 +21,10 @@ use std::sync::Arc;
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::error::Result;
 use futures::future::try_join_all;
-use iceberg::{Catalog, NamespaceIdent};
+use iceberg::{Catalog, NamespaceIdent, SessionCatalog, SessionContext};
 
 use super::schema::IcebergSchemaProvider;
+use super::session_bound::SessionBoundCatalog;
 use crate::to_datafusion_error;
 
 /// Provides an interface to manage and access multiple schemas
@@ -82,6 +83,18 @@ impl IcebergCatalogProvider {
             .collect();
 
         Ok(IcebergCatalogProvider { schemas })
+    }
+
+    /// Creates a provider that uses a fixed Iceberg session context.
+    ///
+    /// All catalog operations, including discovery during construction and
+    /// operations on the resulting table providers, use the supplied context.
+    /// Use a separate provider for each authorization context.
+    pub async fn try_new_with_session_catalog(
+        catalog: Arc<dyn SessionCatalog>,
+        context: SessionContext,
+    ) -> Result<Self> {
+        Self::try_new(Arc::new(SessionBoundCatalog::new(catalog, context))).await
     }
 }
 
